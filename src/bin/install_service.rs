@@ -5,6 +5,59 @@ fn main() {
 
 use anyhow::Error;
 
+#[cfg(target_os = "macos")]
+const MACOS_SERVICE_ID: &str = "io.github.clash-verge-rev.clash-verge-rev.service";
+
+#[cfg(target_os = "macos")]
+fn launchd_service_target() -> String {
+    format!("system/{MACOS_SERVICE_ID}")
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchdInstallPlan {
+    SkipBootout,
+    Bootout,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_launchd_service_probe(
+    exit_code: Option<i32>,
+    diagnostic: &str,
+) -> Result<LaunchdInstallPlan, Error> {
+    match exit_code {
+        Some(0) => Ok(LaunchdInstallPlan::Bootout),
+        Some(113) if diagnostic.contains("Could not find service") => {
+            Ok(LaunchdInstallPlan::SkipBootout)
+        }
+        _ => Err(anyhow::anyhow!(
+            "Unexpected launchctl service probe result (exit code: {:?}): {}",
+            exit_code,
+            diagnostic
+        )),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_launchd_service(debug: bool) -> Result<LaunchdInstallPlan, Error> {
+    let target = launchd_service_target();
+    if debug {
+        println!("Executing: launchctl print {target}");
+    }
+
+    let output = std::process::Command::new("launchctl")
+        .args(["print", &target])
+        .output()
+        .map_err(|e| anyhow::anyhow!("Failed to probe launchd service: {}", e))?;
+    let diagnostic = format!(
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    classify_launchd_service_probe(output.status.code(), &diagnostic)
+}
+
 #[cfg(unix)]
 fn env_u32(key: &str) -> Option<u32> {
     std::env::var(key).ok()?.parse().ok()
@@ -44,7 +97,11 @@ fn main() -> Result<(), Error> {
     use std::path::Path;
 
     let debug = env::args().any(|arg| arg == "--debug");
+    let launchd_install_plan = probe_launchd_service(debug)?;
     let _ = uninstall_old_service();
+
+    let plist_file =
+        "/Library/LaunchDaemons/io.github.clash-verge-rev.clash-verge-rev.service.plist";
 
     let service_binary_path = env::current_exe()
         .unwrap()
@@ -59,6 +116,13 @@ fn main() -> Result<(), Error> {
         "/Library/PrivilegedHelperTools/io.github.clash-verge-rev.clash-verge-rev.service.bundle";
     let contents_path = format!("{}/Contents", bundle_path);
     let macos_path = format!("{}/MacOS", contents_path);
+
+    // A running mismatched service must be stopped before its executable is
+    // replaced. Unexpected launchd failures are fatal; only a missing service
+    // is a valid first-install condition.
+    if launchd_install_plan == LaunchdInstallPlan::Bootout {
+        run_command("launchctl", &["bootout", "system", plist_file], debug)?;
+    }
 
     // 创建 bundle 目录结构
     std::fs::create_dir_all(&macos_path)
@@ -84,8 +148,6 @@ fn main() -> Result<(), Error> {
     }
 
     // 创建并写入 launchd plist
-    let plist_file =
-        "/Library/LaunchDaemons/io.github.clash-verge-rev.clash-verge-rev.service.plist";
     let plist_file = Path::new(plist_file);
 
     let launchd_plist_content = format!(
@@ -99,45 +161,32 @@ fn main() -> Result<(), Error> {
 
     // 设置权限
     // 设置 LaunchDaemons plist 权限
-    let _ = run_command("chmod", &["644", plist_file.to_str().unwrap()], debug);
-    let _ = run_command(
+    run_command("chmod", &["644", plist_file.to_str().unwrap()], debug)?;
+    run_command(
         "chown",
         &["root:wheel", plist_file.to_str().unwrap()],
         debug,
-    );
+    )?;
 
     // 设置二进制文件权限
-    let _ = run_command("chmod", &["544", &target_binary_path], debug);
-    let _ = run_command("chown", &["root:wheel", &target_binary_path], debug);
+    run_command("chmod", &["544", &target_binary_path], debug)?;
+    run_command("chown", &["root:wheel", &target_binary_path], debug)?;
 
     // 设置 bundle 目录及其内容的权限
-    let _ = run_command("chmod", &["755", bundle_path], debug);
-    let _ = run_command("chown", &["-R", "root:wheel", bundle_path], debug);
+    run_command("chmod", &["755", bundle_path], debug)?;
+    run_command("chown", &["-R", "root:wheel", bundle_path], debug)?;
 
     // 加载和启动服务
-    let _ = run_command(
+    run_command(
         "launchctl",
-        &[
-            "enable",
-            "system/io.github.clash-verge-rev.clash-verge-rev.service",
-        ],
+        &["enable", &launchd_service_target()],
         debug,
-    );
-    let _ = run_command(
-        "launchctl",
-        &["bootout", "system", plist_file.to_str().unwrap()],
-        debug,
-    );
-    let _ = run_command(
+    )?;
+    run_command(
         "launchctl",
         &["bootstrap", "system", plist_file.to_str().unwrap()],
         debug,
-    );
-    let _ = run_command(
-        "launchctl",
-        &["start", "io.github.clash-verge-rev.clash-verge-rev.service"],
-        debug,
-    );
+    )?;
 
     Ok(())
 }
@@ -326,4 +375,30 @@ pub fn run_command(cmd: &str, args: &[&str], debug: bool) -> Result<(), Error> {
         stdout,
         stderr
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LaunchdInstallPlan, classify_launchd_service_probe};
+
+    #[test]
+    fn launchd_probe_replaces_a_running_service() {
+        assert_eq!(
+            classify_launchd_service_probe(Some(0), "loaded").unwrap(),
+            LaunchdInstallPlan::Bootout
+        );
+    }
+
+    #[test]
+    fn launchd_probe_accepts_a_missing_service() {
+        assert_eq!(
+            classify_launchd_service_probe(Some(113), "Could not find service").unwrap(),
+            LaunchdInstallPlan::SkipBootout
+        );
+    }
+
+    #[test]
+    fn launchd_probe_rejects_unexpected_failures() {
+        assert!(classify_launchd_service_probe(Some(1), "permission denied").is_err());
+    }
 }
