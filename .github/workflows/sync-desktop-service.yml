@@ -19,9 +19,13 @@ jobs:
     # A push to the desktop repository starts its existing Auto Build workflow.
     # The token is intentionally scoped to that repository rather than using a
     # floating service checkout during the desktop build.
-    if: ${{ env.DESKTOP_REPO_SYNC_TOKEN != '' }}
     steps:
+      - name: Explain missing cross-repository token
+        if: ${{ env.DESKTOP_REPO_SYNC_TOKEN == '' }}
+        run: echo "Set DESKTOP_REPO_SYNC_TOKEN to enable desktop gitlink synchronization."
+
       - name: Checkout desktop repository
+        if: ${{ env.DESKTOP_REPO_SYNC_TOKEN != '' }}
         uses: actions/checkout@v6
         with:
           repository: MikeKen-Ken/clash-verge-rev
@@ -31,6 +35,7 @@ jobs:
           fetch-depth: 0
 
       - name: Advance service submodule to the pushed pin
+        if: ${{ env.DESKTOP_REPO_SYNC_TOKEN != '' }}
         env:
           SERVICE_SHA: ${{ github.sha }}
         run: |
@@ -40,6 +45,7 @@ jobs:
           git add -- vendor/clash-verge-service-ipc
 
       - name: Commit and push the desktop gitlink
+        if: ${{ env.DESKTOP_REPO_SYNC_TOKEN != '' }}
         env:
           SERVICE_SHA: ${{ github.sha }}
         run: |
