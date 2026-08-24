@@ -1,0 +1,53 @@
+name: Sync Desktop Service Pin
+
+on:
+  push:
+    branches:
+      - pin/v2.1.2
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DESKTOP_REPO_SYNC_TOKEN: ${{ secrets.DESKTOP_REPO_SYNC_TOKEN }}
+
+jobs:
+  update-desktop-gitlink:
+    name: Update Clash Verge service gitlink
+    runs-on: ubuntu-latest
+    # A push to the desktop repository starts its existing Auto Build workflow.
+    # The token is intentionally scoped to that repository rather than using a
+    # floating service checkout during the desktop build.
+    if: ${{ env.DESKTOP_REPO_SYNC_TOKEN != '' }}
+    steps:
+      - name: Checkout desktop repository
+        uses: actions/checkout@v6
+        with:
+          repository: MikeKen-Ken/clash-verge-rev
+          ref: dev
+          token: ${{ secrets.DESKTOP_REPO_SYNC_TOKEN }}
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Advance service submodule to the pushed pin
+        env:
+          SERVICE_SHA: ${{ github.sha }}
+        run: |
+          git -C vendor/clash-verge-service-ipc fetch origin pin/v2.1.2
+          git -C vendor/clash-verge-service-ipc cat-file -e "$SERVICE_SHA^{commit}"
+          git -C vendor/clash-verge-service-ipc checkout --detach "$SERVICE_SHA"
+          git add -- vendor/clash-verge-service-ipc
+
+      - name: Commit and push the desktop gitlink
+        env:
+          SERVICE_SHA: ${{ github.sha }}
+        run: |
+          if git diff --cached --quiet; then
+            echo "Desktop already pins service $SERVICE_SHA"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(service): sync pinned IPC service ${SERVICE_SHA:0:12}"
+          git push origin HEAD:dev
