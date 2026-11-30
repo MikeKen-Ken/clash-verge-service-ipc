@@ -136,11 +136,13 @@ async fn cleanup_ipc_path() -> Result<()> {
     #[cfg(unix)]
     {
         use crate::IPC_PATH;
-        use std::path::Path;
         use tokio::fs;
 
-        if Path::new(IPC_PATH).exists() {
-            fs::remove_file(IPC_PATH).await?;
+        if fs::symlink_metadata(IPC_PATH).await.is_ok()
+            && let Err(e) = fs::remove_file(IPC_PATH).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.into());
         }
     }
     #[cfg(windows)]

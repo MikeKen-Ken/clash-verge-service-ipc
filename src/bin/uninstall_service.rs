@@ -20,13 +20,12 @@ fn main() -> Result<(), Error> {
         "/Library/LaunchDaemons/io.github.clash-verge-rev.clash-verge-rev.service.plist";
     let service_id = "io.github.clash-verge-rev.clash-verge-rev.service";
 
-    // 停止并卸载服务
+    let target = format!("system/{}", service_id);
+
+    // 停止并卸载服务（先按 service target 卸载，确保即使 plist 缺失/损坏也能退出残留 job）
     let _ = run_command("launchctl", &["stop", service_id], debug);
-    let _ = run_command(
-        "launchctl",
-        &["disable", &format!("system/{}", service_id)],
-        debug,
-    );
+    let _ = run_command("launchctl", &["disable", &target], debug);
+    let _ = run_command("launchctl", &["bootout", &target], debug);
     let _ = run_command("launchctl", &["bootout", "system", plist_file], debug);
 
     // 删除文件
@@ -39,6 +38,19 @@ fn main() -> Result<(), Error> {
     if Path::new(bundle_path).exists() {
         std::fs::remove_dir_all(bundle_path)
             .map_err(|e| anyhow::anyhow!("Failed to remove bundle directory: {}", e))?;
+    }
+
+    // 清理残留的 Unix socket 文件（包括悬空 symlink）
+    for sock in [
+        clash_verge_service_ipc::IPC_PATH,
+        "/tmp/verge/verge-mihomo.sock",
+    ] {
+        if std::fs::symlink_metadata(sock).is_ok()
+            && let Err(e) = std::fs::remove_file(sock)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("Warning: failed to remove stale socket {}: {}", sock, e);
+        }
     }
 
     Ok(())

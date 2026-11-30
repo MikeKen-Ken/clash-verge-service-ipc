@@ -36,25 +36,55 @@ impl ChildGuard {
     const fn inner(&mut self) -> Option<&mut Child> {
         self.0.as_mut()
     }
+
+    pub async fn stop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            if let Err(e) = child.kill().await {
+                warn!("Failed to kill child ({:?}): {e}", child.id());
+            } else {
+                info!("Successfully killed child ({:?})", child.id());
+            }
+        } else {
+            info!("No running core process found");
+        }
+    }
 }
 
 pub struct CoreManager {
     running_child: Arc<Mutex<Option<ChildGuard>>>,
+    #[cfg(unix)]
+    core_ipc_path: Arc<Mutex<Option<String>>>,
 }
 
 impl CoreManager {
     fn new() -> Self {
         CoreManager {
             running_child: Arc::new(Mutex::new(None)),
+            #[cfg(unix)]
+            core_ipc_path: Arc::new(Mutex::new(None)),
         }
     }
 
     pub async fn start_core(&self, config: ClashConfig) -> Result<()> {
         let value = self.running_child.lock().await.take();
-        if let Some(child) = value {
+        if let Some(mut child) = value {
             info!("Core is already running, stopping existing instance");
-            drop(child);
+            child.stop().await;
             LOGGER_MANAGER.clear_logs().await;
+        }
+
+        #[cfg(unix)]
+        {
+            let ipc_path = config.core_config.core_ipc_path.clone();
+            if !ipc_path.is_empty() {
+                *self.core_ipc_path.lock().await = Some(ipc_path.clone());
+                if tokio::fs::symlink_metadata(&ipc_path).await.is_ok()
+                    && let Err(e) = tokio::fs::remove_file(&ipc_path).await
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    warn!("Failed to remove stale core socket {:?}: {}", ipc_path, e);
+                }
+            }
         }
 
         info!("Starting core with config: {:?}", config);
@@ -85,7 +115,9 @@ impl CoreManager {
         LOGGER_MANAGER.clear_logs().await;
 
         let child_guard = self.running_child.lock().await.take();
-        drop(child_guard);
+        if let Some(mut child) = child_guard {
+            child.stop().await;
+        }
 
         self.after_stop().await;
 
@@ -95,18 +127,26 @@ impl CoreManager {
     pub async fn after_stop(&self) {
         #[cfg(unix)]
         {
-            use std::path::Path;
+            use std::path::PathBuf;
             use tokio::fs;
 
-            let target = Path::new("/tmp/verge/verge-mihomo.sock");
+            let target = self
+                .core_ipc_path
+                .lock()
+                .await
+                .take()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp/verge/verge-mihomo.sock"));
             info!("Removing socket file {:?}", target);
-            if !target.exists() {
+            if fs::symlink_metadata(&target).await.is_err() {
                 info!("{:?} does not exist, no need to remove", target);
-                return;
-            }
-            match fs::remove_file(target).await {
-                Ok(_) => info!("Successfully removed {:?}", target),
-                Err(e) => warn!("Failed to remove {:?}: {}", target, e),
+            } else {
+                match fs::remove_file(&target).await {
+                    Ok(_) => info!("Successfully removed {:?}", target),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => warn!("Failed to remove {:?}: {}", target, e),
+                }
             }
         }
         LOGGER_MANAGER.clear_logs().await;

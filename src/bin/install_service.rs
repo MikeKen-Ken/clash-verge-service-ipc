@@ -5,10 +5,10 @@ fn main() {
 
 use anyhow::Error;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const MACOS_SERVICE_ID: &str = "io.github.clash-verge-rev.clash-verge-rev.service";
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn launchd_service_target() -> String {
     format!("system/{MACOS_SERVICE_ID}")
 }
@@ -21,15 +21,41 @@ enum LaunchdInstallPlan {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn is_launchd_not_found(exit_code: Option<i32>, diagnostic: &str) -> bool {
+    let lower = diagnostic.to_ascii_lowercase();
+    match exit_code {
+        Some(113) | Some(3) => true,
+        Some(code) if code != 0 => {
+            lower.contains("could not find service") || lower.contains("no such process")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn should_retry_launchd_bootstrap(exit_code: Option<i32>, diagnostic: &str) -> bool {
+    let lower = diagnostic.to_ascii_lowercase();
+    matches!(exit_code, Some(5) | Some(36))
+        || lower.contains("input/output error")
+        || lower.contains("operation now in progress")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_launchd_already_loaded(exit_code: Option<i32>, diagnostic: &str) -> bool {
+    let lower = diagnostic.to_ascii_lowercase();
+    exit_code == Some(37)
+        || lower.contains("service already loaded")
+        || lower.contains("already bootstrapped")
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn classify_launchd_service_probe(
     exit_code: Option<i32>,
     diagnostic: &str,
 ) -> Result<LaunchdInstallPlan, Error> {
     match exit_code {
         Some(0) => Ok(LaunchdInstallPlan::Bootout),
-        Some(113) if diagnostic.contains("Could not find service") => {
-            Ok(LaunchdInstallPlan::SkipBootout)
-        }
+        _ if is_launchd_not_found(exit_code, diagnostic) => Ok(LaunchdInstallPlan::SkipBootout),
         _ => Err(anyhow::anyhow!(
             "Unexpected launchctl service probe result (exit code: {:?}): {}",
             exit_code,
@@ -90,6 +116,121 @@ fn resolve_service_group_name() -> String {
 }
 
 #[cfg(target_os = "macos")]
+fn remove_stale_socket(path: &str, debug: bool) {
+    if std::fs::symlink_metadata(path).is_ok() {
+        match std::fs::remove_file(path) {
+            Ok(()) => {
+                if debug {
+                    println!("Removed stale IPC socket: {path}");
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!("Warning: failed to remove stale IPC socket {path}: {e}");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn bootout_launchd_service(plist_file: &str, debug: bool) -> Result<(), Error> {
+    let target = launchd_service_target();
+    if debug {
+        println!("Executing: launchctl bootout {target}");
+    }
+
+    let output = std::process::Command::new("launchctl")
+        .args(["bootout", &target])
+        .output()
+        .map_err(|e| anyhow::anyhow!("Failed to execute 'launchctl bootout {target}': {e}"))?;
+
+    if !output.status.success() {
+        let diag = format!(
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if !is_launchd_not_found(output.status.code(), &diag) {
+            if debug {
+                println!(
+                    "launchctl bootout {target} returned {:?}, falling back to plist bootout",
+                    output.status.code()
+                );
+            }
+            if let Err(plist_err) = run_command("launchctl", &["bootout", "system", plist_file], debug)
+                && !is_launchd_not_found(None, &plist_err.to_string())
+            {
+                return Err(plist_err);
+            }
+        }
+    }
+
+    // launchd bootout can tear down asynchronously; wait until the job disappears before bootstrapping again.
+    for _ in 0..30 {
+        match probe_launchd_service(false) {
+            Ok(LaunchdInstallPlan::SkipBootout) => return Ok(()),
+            Ok(LaunchdInstallPlan::Bootout) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(anyhow::anyhow!(
+        "Timed out waiting for launchd service {target} to unload"
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn bootstrap_launchd_service(plist_file: &str, debug: bool) -> Result<(), Error> {
+    const MAX_ATTEMPTS: usize = 5;
+
+    for attempt in 1..=MAX_ATTEMPTS {
+        if debug {
+            println!("Executing (attempt {attempt}/{MAX_ATTEMPTS}): launchctl bootstrap system {plist_file}");
+        }
+
+        let output = std::process::Command::new("launchctl")
+            .args(["bootstrap", "system", plist_file])
+            .output()
+            .map_err(|e| anyhow::anyhow!("Failed to execute 'launchctl bootstrap': {e}"))?;
+
+        if output.status.success() {
+            return Ok(());
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let diag = format!("stdout: {stdout}\nstderr: {stderr}");
+
+        if is_launchd_already_loaded(output.status.code(), &diag) {
+            if debug {
+                println!("launchd service already loaded, continuing to kickstart");
+            }
+            return Ok(());
+        }
+
+        if attempt < MAX_ATTEMPTS && should_retry_launchd_bootstrap(output.status.code(), &diag) {
+            if debug {
+                eprintln!(
+                    "launchctl bootstrap transient failure (attempt {attempt}/{MAX_ATTEMPTS}, status: {}): {diag}",
+                    output.status
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            continue;
+        }
+
+        return Err(anyhow::anyhow!(
+            "Command \'launchctl bootstrap system {plist_file}\' failed (status: {}):\n{diag}",
+            output.status
+        ));
+    }
+
+    unreachable!("bootstrap loop always returns on success or final attempt")
+}
+
+#[cfg(target_os = "macos")]
 fn main() -> Result<(), Error> {
     use std::env;
     use std::fs::File;
@@ -121,17 +262,36 @@ fn main() -> Result<(), Error> {
     // replaced. Unexpected launchd failures are fatal; only a missing service
     // is a valid first-install condition.
     if launchd_install_plan == LaunchdInstallPlan::Bootout {
-        run_command("launchctl", &["bootout", "system", plist_file], debug)?;
+        bootout_launchd_service(plist_file, debug)?;
     }
+
+    // 清理可能残留的旧 IPC socket，避免新服务监听或客户端探测误判
+    remove_stale_socket(clash_verge_service_ipc::IPC_PATH, debug);
 
     // 创建 bundle 目录结构
     std::fs::create_dir_all(&macos_path)
         .map_err(|e| anyhow::anyhow!("Failed to create bundle directories: {}", e))?;
 
-    // 复制二进制文件到 bundle 的 MacOS 目录
+    // 先写入临时文件再 rename 替换目标路径，确保产生新的 APFS inode，
+    // 避免覆盖旧文件复用 inode 触发 macOS AMFI vnode 代码签名缓存失效 (SIGKILL / CS_INVALID)。
     let target_binary_path = format!("{}/clash-verge-service", macos_path);
-    std::fs::copy(&service_binary_path, &target_binary_path)
-        .map_err(|e| anyhow::anyhow!("Failed to copy service file: {}", e))?;
+    let staged_binary_path = format!("{}/clash-verge-service.new", macos_path);
+    let _ = std::fs::remove_file(&staged_binary_path);
+    std::fs::copy(&service_binary_path, &staged_binary_path)
+        .map_err(|e| anyhow::anyhow!("Failed to stage service file: {}", e))?;
+
+    // 清除可能从下载/解压继承的 quarantine 扩展属性
+    let _ = run_command(
+        "/usr/bin/xattr",
+        &["-d", "com.apple.quarantine", &staged_binary_path],
+        debug,
+    );
+
+    // 设置新二进制文件权限后原子替换
+    run_command("chmod", &["544", &staged_binary_path], debug)?;
+    run_command("chown", &["root:wheel", &staged_binary_path], debug)?;
+    std::fs::rename(&staged_binary_path, &target_binary_path)
+        .map_err(|e| anyhow::anyhow!("Failed to install staged service file: {}", e))?;
 
     // 创建并写入 Info.plist
     let info_plist_path = format!("{}/Info.plist", contents_path);
@@ -168,25 +328,20 @@ fn main() -> Result<(), Error> {
         debug,
     )?;
 
-    // 设置二进制文件权限
-    run_command("chmod", &["544", &target_binary_path], debug)?;
-    run_command("chown", &["root:wheel", &target_binary_path], debug)?;
-
     // 设置 bundle 目录及其内容的权限
     run_command("chmod", &["755", bundle_path], debug)?;
     run_command("chown", &["-R", "root:wheel", bundle_path], debug)?;
+    let _ = run_command(
+        "/usr/bin/xattr",
+        &["-dr", "com.apple.quarantine", bundle_path],
+        debug,
+    );
 
-    // 加载和启动服务
-    run_command(
-        "launchctl",
-        &["enable", &launchd_service_target()],
-        debug,
-    )?;
-    run_command(
-        "launchctl",
-        &["bootstrap", "system", plist_file.to_str().unwrap()],
-        debug,
-    )?;
+    // 加载和启动服务，并用 kickstart -k 绕过 launchd 10s throttle 立即拉起新进程
+    let target = launchd_service_target();
+    run_command("launchctl", &["enable", &target], debug)?;
+    bootstrap_launchd_service(plist_file.to_str().unwrap(), debug)?;
+    run_command("launchctl", &["kickstart", "-k", &target], debug)?;
 
     Ok(())
 }
@@ -379,7 +534,18 @@ pub fn run_command(cmd: &str, args: &[&str], debug: bool) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LaunchdInstallPlan, classify_launchd_service_probe};
+    use super::{
+        LaunchdInstallPlan, classify_launchd_service_probe, is_launchd_already_loaded,
+        is_launchd_not_found, launchd_service_target, should_retry_launchd_bootstrap,
+    };
+
+    #[test]
+    fn launchd_service_target_uses_system_domain() {
+        assert_eq!(
+            launchd_service_target(),
+            "system/io.github.clash-verge-rev.clash-verge-rev.service"
+        );
+    }
 
     #[test]
     fn launchd_probe_replaces_a_running_service() {
@@ -395,10 +561,26 @@ mod tests {
             classify_launchd_service_probe(Some(113), "Could not find service").unwrap(),
             LaunchdInstallPlan::SkipBootout
         );
+        assert_eq!(
+            classify_launchd_service_probe(Some(3), "No such process").unwrap(),
+            LaunchdInstallPlan::SkipBootout
+        );
+        assert!(is_launchd_not_found(Some(1), "Could not find service \"system/foo\""));
+        assert!(!is_launchd_not_found(Some(0), "Could not find service"));
     }
 
     #[test]
     fn launchd_probe_rejects_unexpected_failures() {
         assert!(classify_launchd_service_probe(Some(1), "permission denied").is_err());
+    }
+
+    #[test]
+    fn launchd_bootstrap_retry_and_loaded_detection() {
+        assert!(should_retry_launchd_bootstrap(Some(5), "Bootstrap failed: 5: Input/output error"));
+        assert!(should_retry_launchd_bootstrap(Some(36), "Operation now in progress"));
+        assert!(!should_retry_launchd_bootstrap(Some(1), "permission denied"));
+        assert!(is_launchd_already_loaded(Some(37), "service already loaded"));
+        assert!(is_launchd_already_loaded(Some(1), "Domain already bootstrapped"));
+        assert!(!is_launchd_already_loaded(Some(5), "Input/output error"));
     }
 }

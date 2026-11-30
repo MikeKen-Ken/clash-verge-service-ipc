@@ -1,0 +1,134 @@
+name: macOS Service Smoke Verification
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "test/*"
+
+jobs:
+  clippy-and-tests:
+    name: Clippy & Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.91.0"
+          targets: ${{ matrix.target }}
+          components: clippy
+
+      - name: Run Clippy
+        shell: bash
+        run: cargo clippy --all-targets --all-features --features standalone --target ${{ matrix.target }} -- -D warnings
+
+      - name: Run unit and integration tests
+        shell: bash
+        run: RUST_LOG=clash_verge_service_ipc=trace,kode_bridge=error cargo test --all-features --target ${{ matrix.target }} -- --nocapture
+
+  macos-launchd-smoke:
+    name: macOS launchd Install / Reinstall / Uninstall Smoke
+    needs: clippy-and-tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.91.0"
+          targets: aarch64-apple-darwin
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          cargo build --release --target aarch64-apple-darwin --features standalone \
+            --bin clash-verge-service \
+            --bin clash-verge-service-install \
+            --bin clash-verge-service-uninstall
+
+      - name: Stage binaries and run launchd smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_DIR="$RUNNER_TEMP/service-bins"
+          mkdir -p "$BIN_DIR"
+          cp target/aarch64-apple-darwin/release/clash-verge-service "$BIN_DIR/"
+          cp target/aarch64-apple-darwin/release/clash-verge-service-install "$BIN_DIR/"
+          cp target/aarch64-apple-darwin/release/clash-verge-service-uninstall "$BIN_DIR/"
+          chmod 755 "$BIN_DIR"/clash-verge-service*
+
+          INSTALLED_BIN="/Library/PrivilegedHelperTools/io.github.clash-verge-rev.clash-verge-rev.service.bundle/Contents/MacOS/clash-verge-service"
+          SERVICE_TARGET="system/io.github.clash-verge-rev.clash-verge-rev.service"
+          SOCK_PATH="/tmp/verge/clash-verge-service.sock"
+          MAGIC_HEADER="X-IPC-Magic: Like as the waves make towards the pebbl'd shore, So do our minutes hasten to their end;"
+
+          poll_version() {
+            local body=""
+            for _ in $(seq 1 15); do
+              if body=$(curl --http1.1 -fsS --max-time 5 --unix-socket "$SOCK_PATH" -H "$MAGIC_HEADER" http://localhost/version 2>/dev/null); then
+                echo "GET /version -> $body"
+                if [[ "$body" == *"2.1.2"* ]]; then
+                  return 0
+                fi
+              fi
+              sleep 0.5
+            done
+            echo "Timed out waiting for non-root IPC /version response (last body: $body)"
+            sudo launchctl print "$SERVICE_TARGET" || true
+            return 1
+          }
+
+          echo "=== Install #1 (fresh) with quarantine xattr ==="
+          xattr -w com.apple.quarantine "0081;00000000;Safari;" "$BIN_DIR/clash-verge-service"
+          sudo CLASH_VERGE_SERVICE_GID="$(id -g)" "$BIN_DIR/clash-verge-service-install" --debug
+          sudo launchctl print "$SERVICE_TARGET" | head -n 30
+
+          INODE_1=$(stat -f %i "$INSTALLED_BIN")
+          echo "Installed inode #1: $INODE_1"
+          if xattr -p com.apple.quarantine "$INSTALLED_BIN" >/dev/null 2>&1; then
+            echo "ERROR: com.apple.quarantine still present after install #1"
+            exit 1
+          fi
+          poll_version
+
+          echo "=== Install #2 (upgrade over running service) ==="
+          xattr -w com.apple.quarantine "0081;00000000;Safari;" "$BIN_DIR/clash-verge-service"
+          sudo CLASH_VERGE_SERVICE_GID="$(id -g)" "$BIN_DIR/clash-verge-service-install" --debug
+
+          INODE_2=$(stat -f %i "$INSTALLED_BIN")
+          echo "Installed inode #2: $INODE_2"
+          if [ "$INODE_1" = "$INODE_2" ]; then
+            echo "ERROR: inode did not change on reinstall ($INODE_1 == $INODE_2)"
+            exit 1
+          fi
+          if xattr -p com.apple.quarantine "$INSTALLED_BIN" >/dev/null 2>&1; then
+            echo "ERROR: com.apple.quarantine still present after install #2"
+            exit 1
+          fi
+          sleep 1
+          poll_version
+
+          MAGIC_RES=$(curl --http1.1 -fsS --max-time 5 --unix-socket "$SOCK_PATH" -H "$MAGIC_HEADER" http://localhost/magic)
+          echo "GET /magic -> $MAGIC_RES"
+          [ "$MAGIC_RES" = "Tunglies!" ]
+
+          echo "=== Uninstall ==="
+          sudo "$BIN_DIR/clash-verge-service-uninstall" --debug
+          if sudo launchctl print "$SERVICE_TARGET" >/dev/null 2>&1; then
+            echo "ERROR: service still loaded after uninstall"
+            exit 1
+          fi
+          if [ -e "$SOCK_PATH" ] || [ -L "$SOCK_PATH" ]; then
+            echo "ERROR: socket still present after uninstall: $SOCK_PATH"
+            exit 1
+          fi
+          echo "macOS launchd smoke test passed!"
